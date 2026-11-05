@@ -1,3 +1,8 @@
+// cpp-pubsub - A fast, lightweight, and thread-safe header-only C++17 library for Publish-Subscribe messaging
+// https://github.com/jonoton/cpp-pubsub
+// Copyright (c) 2025 cpp-pubsub
+// Licensed under the MIT License. SPDX-License-Identifier: MIT
+
 #pragma once
 
 #include <algorithm>
@@ -34,8 +39,8 @@
 namespace cpppubsub {
 
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 5;
-constexpr int VERSION_PATCH = 1;
+constexpr int VERSION_MINOR = 6;
+constexpr int VERSION_PATCH = 0;
 
 /**
  * @brief Returns the library version as a string.
