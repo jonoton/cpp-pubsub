@@ -51,16 +51,62 @@ inline std::string version() {
          "." + std::to_string(VERSION_PATCH);
 }
 
-#ifdef _WIN32
 namespace detail {
+#ifdef _WIN32
 inline VOID CALLBACK SelectorWaitCallback(PVOID lpParam,
                                           BOOLEAN TimerOrWaitFired) {
   if (!TimerOrWaitFired) {
     SetEvent(static_cast<HANDLE>(lpParam));
   }
 }
-}  // namespace detail
+
+struct WaitHandle {
+  HANDLE handle{NULL};
+  explicit WaitHandle(HANDLE h = NULL) : handle(h) {}
+  ~WaitHandle() {
+    if (handle) {
+      CloseHandle(handle);
+      handle = NULL;
+    }
+  }
+  WaitHandle(const WaitHandle &) = delete;
+  WaitHandle &operator=(const WaitHandle &) = delete;
+};
+#else
+struct PipeHandle {
+  int fds[2]{-1, -1};
+  PipeHandle() {
+#if defined(__linux__)
+    if (pipe2(fds, O_CLOEXEC | O_NONBLOCK) != 0) {
+      throw std::runtime_error("Failed to create POSIX pipe");
+    }
+#else
+    if (pipe(fds) != 0) {
+      throw std::runtime_error("Failed to create POSIX pipe");
+    }
+    fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    if (fcntl(fds[0], F_SETFL, O_NONBLOCK) == -1 ||
+        fcntl(fds[1], F_SETFL, O_NONBLOCK) == -1) {
+      ::close(fds[0]);
+      ::close(fds[1]);
+      fds[0] = fds[1] = -1;
+      throw std::runtime_error("Failed to set pipe to non-blocking");
+    }
 #endif
+  }
+
+  ~PipeHandle() {
+    if (fds[0] >= 0) ::close(fds[0]);
+    if (fds[1] >= 0) ::close(fds[1]);
+    fds[0] = fds[1] = -1;
+  }
+
+  PipeHandle(const PipeHandle &) = delete;
+  PipeHandle &operator=(const PipeHandle &) = delete;
+};
+#endif
+}  // namespace detail
 
 /**
  * @brief Defines the policy for handling a full subscriber queue.
@@ -79,7 +125,7 @@ template <typename T>
 class Subscriber {
  private:
   std::deque<T> queue_;
-  std::mutex mtx_;
+  mutable std::mutex mtx_;
   bool closed_ = false;
 
   size_t max_capacity_;
@@ -87,9 +133,9 @@ class Subscriber {
   std::condition_variable cv_space_;
 
 #ifdef _WIN32
-  HANDLE event_;
+  std::shared_ptr<detail::WaitHandle> wait_handle_;
 #else
-  int pipe_fds_[2];  // 0 is read, 1 is write
+  std::shared_ptr<detail::PipeHandle> pipe_handle_;
 #endif
 
  public:
@@ -105,36 +151,16 @@ class Subscriber {
       throw std::invalid_argument("max_capacity must be greater than 0");
 
 #ifdef _WIN32
-    // Manual-reset event
-    event_ = CreateEvent(NULL, TRUE, FALSE, NULL);
-    if (!event_) throw std::runtime_error("Failed to create Windows Event");
+    HANDLE event = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!event) throw std::runtime_error("Failed to create Windows Event");
+    wait_handle_ = std::make_shared<detail::WaitHandle>(event);
 #else
-#if defined(__linux__)
-    if (pipe2(pipe_fds_, O_CLOEXEC | O_NONBLOCK) != 0)
-      throw std::runtime_error("Failed to create POSIX pipe");
-#else
-    if (pipe(pipe_fds_) != 0)
-      throw std::runtime_error("Failed to create POSIX pipe");
-    fcntl(pipe_fds_[0], F_SETFD, FD_CLOEXEC);
-    fcntl(pipe_fds_[1], F_SETFD, FD_CLOEXEC);
-    if (fcntl(pipe_fds_[0], F_SETFL, O_NONBLOCK) == -1 ||
-        fcntl(pipe_fds_[1], F_SETFL, O_NONBLOCK) == -1) {
-      ::close(pipe_fds_[0]);
-      ::close(pipe_fds_[1]);
-      throw std::runtime_error("Failed to set pipe to non-blocking");
-    }
-#endif
+    pipe_handle_ = std::make_shared<detail::PipeHandle>();
 #endif
   }
 
   ~Subscriber() {
     close();
-#ifdef _WIN32
-    if (event_) CloseHandle(event_);
-#else
-    ::close(pipe_fds_[0]);
-    ::close(pipe_fds_[1]);
-#endif
   }
 
   // Subscriber is non-copyable and non-movable to ensure resource-safety
@@ -148,13 +174,23 @@ class Subscriber {
    * @brief Retrieves the Windows event handle for polling.
    * @return The HANDLE object.
    */
-  HANDLE GetWaitHandle() const { return event_; }
+  HANDLE GetWaitHandle() const {
+    return wait_handle_ ? wait_handle_->handle : NULL;
+  }
+  std::shared_ptr<detail::WaitHandle> GetWaitObject() const {
+    return wait_handle_;
+  }
 #else
   /**
    * @brief Retrieves the POSIX file descriptor for polling.
    * @return The file descriptor.
    */
-  int GetWaitFD() const { return pipe_fds_[0]; }
+  int GetWaitFD() const {
+    return pipe_handle_ ? pipe_handle_->fds[0] : -1;
+  }
+  std::shared_ptr<detail::PipeHandle> GetPipeHandle() const {
+    return pipe_handle_;
+  }
 #endif
 
   /**
@@ -188,10 +224,14 @@ class Subscriber {
     // Signal OS event (inside mutex lock to prevent lost wakeups)
     if (needs_signal) {
 #ifdef _WIN32
-      SetEvent(event_);
+      if (wait_handle_ && wait_handle_->handle) {
+        SetEvent(wait_handle_->handle);
+      }
 #else
-      char c = 1;
-      [[maybe_unused]] auto res = write(pipe_fds_[1], &c, 1);
+      if (pipe_handle_ && pipe_handle_->fds[1] >= 0) {
+        char c = 1;
+        [[maybe_unused]] auto res = write(pipe_handle_->fds[1], &c, 1);
+      }
 #endif
     }
   }
@@ -223,10 +263,14 @@ class Subscriber {
     // Signal OS event (inside mutex lock to prevent lost wakeups)
     if (needs_signal) {
 #ifdef _WIN32
-      SetEvent(event_);
+      if (wait_handle_ && wait_handle_->handle) {
+        SetEvent(wait_handle_->handle);
+      }
 #else
-      char c = 1;
-      [[maybe_unused]] auto res = write(pipe_fds_[1], &c, 1);
+      if (pipe_handle_ && pipe_handle_->fds[1] >= 0) {
+        char c = 1;
+        [[maybe_unused]] auto res = write(pipe_handle_->fds[1], &c, 1);
+      }
 #endif
     }
   }
@@ -244,12 +288,16 @@ class Subscriber {
       std::lock_guard<std::mutex> lock(mtx_);
       if (queue_.empty()) {
 #ifdef _WIN32
-        ResetEvent(event_);
+        if (wait_handle_ && wait_handle_->handle) {
+          ResetEvent(wait_handle_->handle);
+        }
 #else
         // Clear the pipe so poll stops triggering (inside lock to prevent
         // races)
-        char drain_buf[256];
-        while (read(pipe_fds_[0], drain_buf, sizeof(drain_buf)) > 0) {
+        if (pipe_handle_ && pipe_handle_->fds[0] >= 0) {
+          char drain_buf[256];
+          while (read(pipe_handle_->fds[0], drain_buf, sizeof(drain_buf)) > 0) {
+          }
         }
 #endif
         return std::nullopt;
@@ -261,11 +309,15 @@ class Subscriber {
 
       if (queue_.empty()) {
 #ifdef _WIN32
-        ResetEvent(event_);
+        if (wait_handle_ && wait_handle_->handle) {
+          ResetEvent(wait_handle_->handle);
+        }
 #else
         // Clear the pipe (inside lock to prevent races)
-        char drain_buf[256];
-        while (read(pipe_fds_[0], drain_buf, sizeof(drain_buf)) > 0) {
+        if (pipe_handle_ && pipe_handle_->fds[0] >= 0) {
+          char drain_buf[256];
+          while (read(pipe_handle_->fds[0], drain_buf, sizeof(drain_buf)) > 0) {
+          }
         }
 #endif
       }
@@ -286,12 +338,24 @@ class Subscriber {
     if (closed_) return;
     closed_ = true;
 #ifdef _WIN32
-    SetEvent(event_);
+    if (wait_handle_ && wait_handle_->handle) {
+      SetEvent(wait_handle_->handle);
+    }
 #else
-    char c = 1;
-    [[maybe_unused]] auto res = write(pipe_fds_[1], &c, 1);
+    if (pipe_handle_ && pipe_handle_->fds[1] >= 0) {
+      char c = 1;
+      [[maybe_unused]] auto res = write(pipe_handle_->fds[1], &c, 1);
+    }
 #endif
     cv_space_.notify_all();
+  }
+
+  /**
+   * @brief Returns whether the subscriber has been closed.
+   */
+  bool is_closed() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return closed_;
   }
 };
 
@@ -604,16 +668,18 @@ class Selector {
  private:
   struct WaitTarget {
 #ifdef _WIN32
-    HANDLE handle;
+    HANDLE handle{NULL};
+    std::shared_ptr<detail::WaitHandle> wait_obj;
 #else
-    int fd;
+    int fd{-1};
+    std::shared_ptr<detail::PipeHandle> pipe_handle;
 #endif
     std::function<bool()> process_all;
     std::function<bool()> is_expired;
     std::atomic<bool> dead{false};
   };
 
-  std::mutex mtx_;
+  mutable std::mutex mtx_;
   std::vector<std::shared_ptr<WaitTarget>> targets_;
   bool dirty_ = true;
 #ifdef _WIN32
@@ -686,16 +752,29 @@ class Selector {
    * referenced by the callback outlive the Selector or the Subscriber to
    * avoid dangling references.
    */
+  /**
+   * @brief Returns the number of currently tracked targets.
+   */
+  size_t TargetCount() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return targets_.size();
+  }
+
   template <typename T, typename F>
   void Add(std::shared_ptr<Subscriber<T>> sub, F &&callback) {
     auto target = std::make_shared<WaitTarget>();
 #ifdef _WIN32
     target->handle = sub->GetWaitHandle();
+    target->wait_obj = sub->GetWaitObject();
 #else
     target->fd = sub->GetWaitFD();
+    target->pipe_handle = sub->GetPipeHandle();
 #endif
     std::weak_ptr<Subscriber<T>> weak_sub = sub;
-    target->is_expired = [weak_sub]() -> bool { return weak_sub.expired(); };
+    target->is_expired = [weak_sub]() -> bool {
+      auto locked = weak_sub.lock();
+      return !locked || locked->is_closed();
+    };
     target->process_all = [weak_sub,
                            callback = std::forward<F>(callback)]() -> bool {
       auto locked_sub = weak_sub.lock();
@@ -706,6 +785,9 @@ class Selector {
         auto msg = locked_sub->try_receive();
         if (!msg) break;
         callback(std::move(*msg));
+      }
+      if (locked_sub->is_closed()) {
+        return false;
       }
       return true;  // Still alive
     };

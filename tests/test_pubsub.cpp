@@ -747,3 +747,43 @@ TEST(WorkerTest, StopWakesImmediately) {
 
   EXPECT_LT(elapsed.count(), 300);
 }
+
+TEST(SelectorTest, EvictsClosedSubscriber) {
+  PubSub ps;
+  Selector selector;
+  auto sub = ps.Subscribe<int>("close_topic_evict");
+  std::atomic<int> received{0};
+  selector.Add<int>(sub, [&received](const int &v) { received += v; });
+
+  EXPECT_EQ(selector.TargetCount(), 1);
+
+  sub->close();
+  // WaitFor will detect that sub is closed and evict it
+  selector.WaitFor(std::chrono::milliseconds(50));
+  selector.WaitFor(std::chrono::milliseconds(10));
+  EXPECT_EQ(selector.TargetCount(), 0);
+}
+
+TEST(SelectorTest, SafeSubscriberDestructionDuringPoll) {
+  Selector selector;
+  std::atomic<bool> stop_polling{false};
+
+  auto sub = std::make_shared<cpppubsub::Subscriber<int>>();
+  selector.Add<int>(sub, [](const int&) {});
+
+  std::thread poller([&]() {
+    while (!stop_polling.load()) {
+      selector.WaitFor(std::chrono::milliseconds(100));
+    }
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  sub.reset();
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+  stop_polling = true;
+  selector.Wakeup();
+  poller.join();
+
+  EXPECT_EQ(selector.TargetCount(), 0);
+}
