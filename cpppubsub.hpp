@@ -109,19 +109,21 @@ class Subscriber {
     event_ = CreateEvent(NULL, TRUE, FALSE, NULL);
     if (!event_) throw std::runtime_error("Failed to create Windows Event");
 #else
+#if defined(__linux__)
+    if (pipe2(pipe_fds_, O_CLOEXEC | O_NONBLOCK) != 0)
+      throw std::runtime_error("Failed to create POSIX pipe");
+#else
     if (pipe(pipe_fds_) != 0)
       throw std::runtime_error("Failed to create POSIX pipe");
-    // Set both ends to non-blocking
-    if (fcntl(pipe_fds_[0], F_SETFL, O_NONBLOCK) == -1) {
+    fcntl(pipe_fds_[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pipe_fds_[1], F_SETFD, FD_CLOEXEC);
+    if (fcntl(pipe_fds_[0], F_SETFL, O_NONBLOCK) == -1 ||
+        fcntl(pipe_fds_[1], F_SETFL, O_NONBLOCK) == -1) {
       ::close(pipe_fds_[0]);
       ::close(pipe_fds_[1]);
-      throw std::runtime_error("Failed to set pipe read end to non-blocking");
+      throw std::runtime_error("Failed to set pipe to non-blocking");
     }
-    if (fcntl(pipe_fds_[1], F_SETFL, O_NONBLOCK) == -1) {
-      ::close(pipe_fds_[0]);
-      ::close(pipe_fds_[1]);
-      throw std::runtime_error("Failed to set pipe write end to non-blocking");
-    }
+#endif
 #endif
   }
 

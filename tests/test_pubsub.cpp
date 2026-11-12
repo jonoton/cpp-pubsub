@@ -724,3 +724,12 @@ TEST(WorkerTest, CatchesExceptionsInCallbacks) {
   EXPECT_GE(error_count.load(), 2);
   EXPECT_EQ(processed_count.load(), 10);
 }
+
+#ifndef _WIN32
+TEST(SubscriberTest, PipeFdHasCloexec) {
+  auto sub = std::make_shared<cpppubsub::Subscriber<int>>();
+  int flags = fcntl(sub->GetWaitFD(), F_GETFD);
+  EXPECT_NE(flags, -1);
+  EXPECT_TRUE(flags & FD_CLOEXEC);
+}
+#endif
