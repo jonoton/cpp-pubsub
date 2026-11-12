@@ -848,6 +848,9 @@ class Selector {
  * Thread Pool API fallback, which may increase processing latency.
  */
 class Worker {
+ public:
+  using ErrorHandler = std::function<void(const std::exception_ptr &)>;
+
  private:
   std::atomic<bool> running_{false};
   std::thread thread_;
@@ -856,6 +859,20 @@ class Worker {
   std::mutex worker_mutex_;
   std::function<void()> tick_callback_;
   std::chrono::milliseconds timeout_{50};
+  ErrorHandler error_handler_;
+
+  void InvokeErrorHandler(const std::exception_ptr &ep) {
+    ErrorHandler handler;
+    {
+      std::lock_guard<std::mutex> lock(worker_mutex_);
+      handler = error_handler_;
+    }
+    if (handler) {
+      try {
+        handler(ep);
+      } catch (...) {}
+    }
+  }
 
   void ThreadLoop() {
     while (running_.load(std::memory_order_relaxed)) {
@@ -869,7 +886,19 @@ class Worker {
 
       selector_.WaitFor(timeout);
 
-      if (callback) callback();
+      if (!running_.load(std::memory_order_relaxed)) {
+        break;
+      }
+
+      if (callback) {
+        try {
+          callback();
+        } catch (const std::exception &) {
+          InvokeErrorHandler(std::current_exception());
+        } catch (...) {
+          InvokeErrorHandler(std::current_exception());
+        }
+      }
     }
   }
 
@@ -881,6 +910,15 @@ class Worker {
   ~Worker() { Stop(); }
 
   /**
+   * @brief Sets an error handler for unhandled exceptions in callbacks.
+   * @param handler The error callback.
+   */
+  void SetErrorHandler(ErrorHandler handler) {
+    std::lock_guard<std::mutex> lock(worker_mutex_);
+    error_handler_ = std::move(handler);
+  }
+
+  /**
    * @brief Adds a subscription to the background worker.
    * @tparam T The message type.
    * @param sub The subscriber to monitor.
@@ -888,7 +926,15 @@ class Worker {
    */
   template <typename T, typename F>
   void AddSubscription(std::shared_ptr<Subscriber<T>> sub, F &&callback) {
-    selector_.Add(sub, std::forward<F>(callback));
+    selector_.Add(sub, [this, cb = std::forward<F>(callback)](auto &&msg) {
+      try {
+        cb(std::forward<decltype(msg)>(msg));
+      } catch (const std::exception &) {
+        InvokeErrorHandler(std::current_exception());
+      } catch (...) {
+        InvokeErrorHandler(std::current_exception());
+      }
+    });
   }
 
   /**

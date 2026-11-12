@@ -680,3 +680,47 @@ TEST(PubSubTest, TryReceiveDrainsPipeBuffer) {
   }
   EXPECT_FALSE(sub->try_receive().has_value());
 }
+
+TEST(WorkerTest, CatchesExceptionsInCallbacks) {
+  PubSub ps;
+  auto sub = ps.Subscribe<int>("throw_topic");
+
+  Worker worker;
+  std::atomic<int> error_count{0};
+  std::atomic<int> processed_count{0};
+
+  worker.SetErrorHandler([&error_count](const std::exception_ptr &ep) {
+    try {
+      if (ep) std::rethrow_exception(ep);
+    } catch (const std::runtime_error &) {
+      error_count++;
+    } catch (...) {
+      error_count++;
+    }
+  });
+
+  worker.AddSubscription<int>(sub, [&processed_count](const int &val) {
+    if (val == 1) {
+      throw std::runtime_error("Simulated subscription error");
+    }
+    processed_count += val;
+  });
+
+  std::atomic<bool> tick_threw{false};
+  worker.SetTickCallback(std::chrono::milliseconds(10), [&tick_threw]() {
+    if (!tick_threw.exchange(true)) {
+      throw std::runtime_error("Simulated tick error");
+    }
+  });
+
+  worker.Start();
+
+  ps.Publish<int>("throw_topic", 1);
+  ps.Publish<int>("throw_topic", 10);
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  worker.Stop();
+
+  EXPECT_GE(error_count.load(), 2);
+  EXPECT_EQ(processed_count.load(), 10);
+}
