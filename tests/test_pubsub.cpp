@@ -651,3 +651,19 @@ TEST(PubSubTest, PublishLvalueDoesNotMove) {
   ASSERT_TRUE(msg.has_value());
   EXPECT_EQ(*msg, "hello world");
 }
+
+TEST(PubSubTest, AddSubscriberDeduplication) {
+  auto topic = std::make_shared<cpppubsub::Topic<int>>();
+  auto sub = std::make_shared<cpppubsub::Subscriber<int>>();
+  topic->AddSubscriber(sub);
+  topic->AddSubscriber(sub);
+
+  topic->Publish(42);
+
+  auto msg1 = sub->try_receive();
+  EXPECT_TRUE(msg1.has_value());
+  EXPECT_EQ(*msg1, 42);
+
+  auto msg2 = sub->try_receive();
+  EXPECT_FALSE(msg2.has_value());
+}

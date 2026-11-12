@@ -351,7 +351,18 @@ class Topic : public TopicBase {
    * @param sub A shared pointer to the subscriber.
    */
   void AddSubscriber(std::shared_ptr<Subscriber<T>> sub) {
+    if (!sub) return;
     std::lock_guard<std::mutex> lock(mtx_);
+    for (auto it = subscribers_.begin(); it != subscribers_.end();) {
+      auto shared = it->lock();
+      if (!shared) {
+        it = subscribers_.erase(it);
+      } else if (shared == sub) {
+        return;
+      } else {
+        ++it;
+      }
+    }
     subscribers_.push_back(sub);
   }
 
