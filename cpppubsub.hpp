@@ -246,8 +246,8 @@ class Subscriber {
 #else
         // Clear the pipe so poll stops triggering (inside lock to prevent
         // races)
-        char c;
-        while (read(pipe_fds_[0], &c, 1) > 0) {
+        char drain_buf[256];
+        while (read(pipe_fds_[0], drain_buf, sizeof(drain_buf)) > 0) {
         }
 #endif
         return std::nullopt;
@@ -262,8 +262,8 @@ class Subscriber {
         ResetEvent(event_);
 #else
         // Clear the pipe (inside lock to prevent races)
-        char c;
-        while (read(pipe_fds_[0], &c, 1) > 0) {
+        char drain_buf[256];
+        while (read(pipe_fds_[0], drain_buf, sizeof(drain_buf)) > 0) {
         }
 #endif
       }

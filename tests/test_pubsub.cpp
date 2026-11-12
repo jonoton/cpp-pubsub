@@ -667,3 +667,16 @@ TEST(PubSubTest, AddSubscriberDeduplication) {
   auto msg2 = sub->try_receive();
   EXPECT_FALSE(msg2.has_value());
 }
+
+TEST(PubSubTest, TryReceiveDrainsPipeBuffer) {
+  auto sub = std::make_shared<cpppubsub::Subscriber<int>>(1000);
+  for (int i = 0; i < 300; ++i) {
+    sub->push(i);
+  }
+  for (int i = 0; i < 300; ++i) {
+    auto val = sub->try_receive();
+    ASSERT_TRUE(val.has_value());
+    EXPECT_EQ(*val, i);
+  }
+  EXPECT_FALSE(sub->try_receive().has_value());
+}
