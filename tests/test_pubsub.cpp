@@ -640,3 +640,14 @@ TEST(SelectorTest, LargeTimeoutClamping) {
   EXPECT_TRUE(processed);
   EXPECT_EQ(received_val.load(), 123);
 }
+
+TEST(PubSubTest, PublishLvalueDoesNotMove) {
+  PubSub ps;
+  auto sub = ps.Subscribe<std::string>("test_lvalue");
+  std::string original = "hello world";
+  ps.Publish("test_lvalue", original);
+  EXPECT_EQ(original, "hello world");
+  auto msg = sub->try_receive();
+  ASSERT_TRUE(msg.has_value());
+  EXPECT_EQ(*msg, "hello world");
+}

@@ -575,7 +575,7 @@ class PubSub {
   template <typename T>
   void Publish(const std::string &name, T &&message) {
     auto topic = GetOrCreateTopic<typename std::decay<T>::type>(name);
-    topic->Publish(std::move(message));
+    topic->Publish(std::forward<T>(message));
   }
 };
 
