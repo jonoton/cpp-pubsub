@@ -615,14 +615,67 @@ class Selector {
 
   std::mutex mtx_;
   std::vector<std::shared_ptr<WaitTarget>> targets_;
-  bool dirty_ = false;
+  bool dirty_ = true;
 #ifdef _WIN32
   std::vector<HANDLE> cached_handles_;
+  HANDLE wakeup_event_{NULL};
 #else
   std::vector<struct pollfd> cached_fds_;
+  int wakeup_pipe_[2]{-1, -1};
 #endif
 
  public:
+  Selector() {
+#ifdef _WIN32
+    wakeup_event_ = CreateEvent(NULL, FALSE, FALSE, NULL);
+    if (!wakeup_event_) throw std::runtime_error("Failed to create Windows Event");
+#else
+#if defined(__linux__)
+    if (pipe2(wakeup_pipe_, O_CLOEXEC | O_NONBLOCK) != 0) {
+      throw std::runtime_error("Failed to create POSIX pipe");
+    }
+#else
+    if (pipe(wakeup_pipe_) != 0) {
+      throw std::runtime_error("Failed to create POSIX pipe");
+    }
+    fcntl(wakeup_pipe_[0], F_SETFD, FD_CLOEXEC);
+    fcntl(wakeup_pipe_[1], F_SETFD, FD_CLOEXEC);
+    fcntl(wakeup_pipe_[0], F_SETFL, O_NONBLOCK);
+    fcntl(wakeup_pipe_[1], F_SETFL, O_NONBLOCK);
+#endif
+#endif
+  }
+
+  ~Selector() {
+#ifdef _WIN32
+    if (wakeup_event_) {
+      CloseHandle(wakeup_event_);
+      wakeup_event_ = NULL;
+    }
+#else
+    if (wakeup_pipe_[0] >= 0) ::close(wakeup_pipe_[0]);
+    if (wakeup_pipe_[1] >= 0) ::close(wakeup_pipe_[1]);
+    wakeup_pipe_[0] = wakeup_pipe_[1] = -1;
+#endif
+  }
+
+  Selector(const Selector &) = delete;
+  Selector &operator=(const Selector &) = delete;
+
+  /**
+   * @brief Wakes up any active WaitFor call on this selector.
+   */
+  void Wakeup() {
+#ifdef _WIN32
+    if (wakeup_event_) SetEvent(wakeup_event_);
+#else
+    if (wakeup_pipe_[1] >= 0) {
+      char c = 1;
+      [[maybe_unused]] auto res = write(wakeup_pipe_[1], &c, 1);
+    }
+#endif
+  }
+
   /**
    * @brief Adds a subscriber to the selector with a callback.
    * @tparam T The message type.
@@ -722,23 +775,15 @@ class Selector {
 
 #ifdef _WIN32
         cached_handles_.clear();
+        cached_handles_.push_back(wakeup_event_);
         for (const auto &t : targets_) cached_handles_.push_back(t->handle);
 #else
         cached_fds_.clear();
+        cached_fds_.push_back({wakeup_pipe_[0], POLLIN, 0});
         for (const auto &t : targets_)
           cached_fds_.push_back({t->fd, POLLIN, 0});
 #endif
         dirty_ = false;
-      }
-
-      if (targets_.empty()) {
-        lock.unlock();
-        if (timeout_ms > 0) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(timeout_ms));
-        } else if (timeout_ms < 0) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        return false;
       }
 
       local_targets = targets_;
@@ -757,10 +802,10 @@ class Selector {
 
       if (result >= WAIT_OBJECT_0 && result < WAIT_OBJECT_0 + handles.size()) {
         bool any_processed = false;
-        for (size_t i = 0; i < handles.size(); ++i) {
+        for (size_t i = 1; i < handles.size(); ++i) {
           if (WaitForSingleObject(handles[i], 0) == WAIT_OBJECT_0) {
-            if (!local_targets[i]->process_all()) {
-              local_targets[i]->dead = true;
+            if (!local_targets[i - 1]->process_all()) {
+              local_targets[i - 1]->dead = true;
               std::lock_guard<std::mutex> lock(mtx_);
               dirty_ = true;
             }
@@ -824,11 +869,15 @@ class Selector {
 #else
     int result = poll(fds.data(), fds.size(), static_cast<int>(timeout_ms));
     if (result > 0) {
+      if (fds[0].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) {
+        char buf[256];
+        while (read(wakeup_pipe_[0], buf, sizeof(buf)) > 0) {}
+      }
       bool processed = false;
-      for (size_t i = 0; i < fds.size(); ++i) {
+      for (size_t i = 1; i < fds.size(); ++i) {
         if (fds[i].revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) {
-          if (!local_targets[i]->process_all()) {
-            local_targets[i]->dead = true;
+          if (!local_targets[i - 1]->process_all()) {
+            local_targets[i - 1]->dead = true;
             std::lock_guard<std::mutex> lock(mtx_);
             dirty_ = true;
           }
@@ -966,6 +1015,7 @@ class Worker {
    */
   void Stop() {
     if (running_.exchange(false)) {
+      selector_.Wakeup();
       if (thread_.joinable()) {
         if (std::this_thread::get_id() == thread_.get_id()) {
           thread_.detach();

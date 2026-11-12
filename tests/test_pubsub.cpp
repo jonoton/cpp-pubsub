@@ -733,3 +733,17 @@ TEST(SubscriberTest, PipeFdHasCloexec) {
   EXPECT_TRUE(flags & FD_CLOEXEC);
 }
 #endif
+
+TEST(WorkerTest, StopWakesImmediately) {
+  Worker worker;
+  worker.SetTickCallback(std::chrono::milliseconds(1000), []() {});
+  worker.Start();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+  auto start = std::chrono::steady_clock::now();
+  worker.Stop();
+  auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - start);
+
+  EXPECT_LT(elapsed.count(), 300);
+}
