@@ -652,6 +652,36 @@ TEST(PubSubTest, PublishLvalueDoesNotMove) {
   EXPECT_EQ(*msg, "hello world");
 }
 
+TEST(PubSubTest, PublishCStringAsStdString) {
+  PubSub ps;
+  // Publishing a literal before any subscriber exists must create a
+  // std::string topic, not a char[N] / const char* one.
+  ps.Publish("cstr_topic", "dropped");
+  auto sub = ps.Subscribe<std::string>("cstr_topic");
+
+  ps.Publish("cstr_topic", "literal");
+  const char *cptr = "const char ptr";
+  ps.Publish("cstr_topic", cptr);
+  char buf[] = "char array";
+  ps.Publish("cstr_topic", buf);
+  char *mptr = buf;
+  ps.Publish("cstr_topic", mptr);
+
+  for (const char *expected :
+       {"literal", "const char ptr", "char array", "char array"}) {
+    auto msg = sub->try_receive();
+    ASSERT_TRUE(msg.has_value());
+    EXPECT_EQ(*msg, expected);
+  }
+  EXPECT_FALSE(sub->try_receive().has_value());
+
+  const char *null_cptr = nullptr;
+  EXPECT_THROW(ps.Publish("cstr_topic", null_cptr), std::invalid_argument);
+  char *null_mptr = nullptr;
+  EXPECT_THROW(ps.Publish("cstr_topic", null_mptr), std::invalid_argument);
+  EXPECT_FALSE(sub->try_receive().has_value());
+}
+
 TEST(PubSubTest, AddSubscriberDeduplication) {
   auto topic = std::make_shared<cpppubsub::Topic<int>>();
   auto sub = std::make_shared<cpppubsub::Subscriber<int>>();

@@ -37,6 +37,13 @@ int main() {
 }
 ```
 
+> [!IMPORTANT]
+> **Message types must match exactly.** A topic's type is fixed by the first `Subscribe`, `Publish`, or `CreatePublisher` call that creates it. Using a different type for the same topic name throws `std::invalid_argument("Type mismatch on topic: ...")`.
+
+As a convenience, C strings (string literals, `const char*`, `char*` and `char` arrays) passed to `broker.Publish` are always published as `std::string`, so `broker.Publish("system_events", "text")` delivers to `Subscribe<std::string>("system_events")` subscribers. Publishing a null `const char*`/`char*` throws `std::invalid_argument`.
+
+Publishing an lvalue copies it (the original is left untouched); publishing an rvalue (e.g. `std::move(msg)` or a temporary) moves it into the subscriber queue.
+
 > **Note:** For high-frequency publishing scenarios, see [Advanced Usage: High-Performance Publishing](./advanced-usage.html#high-performance-publishing) to learn how to bypass internal broker lookups.
 
 ## Queue Capacities & Overflow Policies
@@ -57,9 +64,28 @@ auto sub = broker.Subscribe<std::string>("fast_topic", 5000, cpppubsub::Overflow
 
 ### Available Policies
 
-- **`cpppubsub::OverflowPolicy::Block` (Default):** Pauses the publisher thread until space becomes available. Use this when you cannot afford to drop messages.
+- **`cpppubsub::OverflowPolicy::Block` (Default):** Pauses the publisher thread until space becomes available (or until the subscriber is closed). Use this when you cannot afford to drop messages. A blocked publisher does not hold the topic lock, so other threads can still subscribe to the topic in the meantime.
 - **`cpppubsub::OverflowPolicy::DropOldest`:** Discards the oldest unread message in the subscriber's queue to make room for the new one. Use this for high-frequency topics where only the latest data matters (e.g., sensor telemetry).
 - **`cpppubsub::OverflowPolicy::DropNewest`:** Discards the incoming published message if the queue is full. Use this when you want to protect the publisher but keep the oldest pending data.
+
+## Closing a Subscriber
+
+A subscriber can be closed explicitly with `close()`. After closing:
+
+- New messages pushed to it are silently discarded.
+- Any publisher blocked on it (via `OverflowPolicy::Block`) is released immediately.
+- A `Selector` or `Worker` monitoring it is woken and evicts it from its watch list.
+- Messages already in the queue can still be drained with `try_receive()`.
+
+```cpp
+sub->close();
+bool closed = sub->is_closed();   // true
+
+// Drain anything that arrived before close()
+while (auto msg = sub->try_receive()) { /* ... */ }
+```
+
+The subscriber is also closed automatically when it is destroyed.
 
 ## Explicit Unsubscribe & Topic Lifecycle
 
@@ -73,8 +99,10 @@ To immediately disconnect a subscriber and stop it from receiving new messages w
 broker.Unsubscribe<std::string>("system_events", sub);
 ```
 
+`Unsubscribe` only detaches the subscriber from the topic; it does not close it, so already-queued messages remain readable. If the topic does not exist or the type does not match, the call is a no-op.
+
 ### Explicit Topic Removal
-You can explicitly remove a topic from the broker, which deletes the topic mapping and frees resources. Any existing publishers or subscribers for that topic will be disconnected from future publications on that topic name:
+You can explicitly remove a topic from the broker, which deletes the topic mapping and frees resources. Any existing subscribers for that topic will be disconnected from future publications on that topic name. Existing `Publisher` objects keep a reference to the old topic and will keep delivering to its remaining subscribers, but not to subscribers created afterwards (a new `Subscribe` creates a fresh topic):
 
 ```cpp
 // Remove a specific topic

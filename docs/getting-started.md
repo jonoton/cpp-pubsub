@@ -66,5 +66,31 @@ Compile it directly (ensure you enable C++17 and link `pthread` on Linux):
 g++ -std=c++17 -pthread main.cpp -o my_app
 ```
 
+## CMake Options
+
+| Option | Default | Description |
+|---|---|---|
+| `CPPPUBSUB_BUILD_EXAMPLES` | `ON` when top-level, `OFF` otherwise | Build the programs in `examples/`. |
+| `CPPPUBSUB_BUILD_TESTS` | `ON` when top-level, `OFF` otherwise | Build the Google Test suite (downloads GoogleTest v1.18.0 via `FetchContent`). |
+
+When `cpp-pubsub` is pulled in via `FetchContent` or `add_subdirectory`, neither examples nor tests are built unless you turn them on. The `cpppubsub::cpppubsub` target requires C++17 and links `Threads::Threads` automatically; on Windows it also defines `NOMINMAX`.
+
+## Checking the Version
+
+The library version is available both at compile time and at runtime:
+
+```cpp
+#include "cpppubsub.hpp"
+#include <iostream>
+
+static_assert(cpppubsub::VERSION_MAJOR >= 1, "cpp-pubsub 1.x or newer required");
+
+int main() {
+    std::cout << "cpp-pubsub " << cpppubsub::version() << "\n";  // e.g. "1.8.0"
+}
+```
+
+See `examples/version_check.cpp` for a runnable version.
+
 ---
 [🏠 Home](./) | [Next: Basic Usage >](./basic-usage.html)

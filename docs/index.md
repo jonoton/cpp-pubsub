@@ -9,7 +9,8 @@ layout: default
 ### Key Features
 - **Thread-Safe by Design:** Safe multi-threaded dispatching with standard C++ primitives ensures publishers and subscribers can interact without data races.
 - **Robust Memory Management:** Built from the ground up to respect C++ smart pointers (`std::shared_ptr`). Zero-leak guarantees even when unread messages are dropped from full queues, and automatic cleanup of disconnected subscribers.
-- **Background Workers:** OS-level events power high-performance background multiplexing for advanced systems.
+- **Background Workers:** OS-level events power high-performance background multiplexing for advanced systems, with exception-safe callbacks, optional error handlers, and immediate shutdown.
+- **Move-Only Support:** Publish move-only types such as `std::unique_ptr<T>`, and broadcast them to multiple subscribers via a `clone()` method or a `Cloner` specialization.
 
 ## Documentation Pages
 

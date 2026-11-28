@@ -39,7 +39,7 @@
 namespace cpppubsub {
 
 constexpr int VERSION_MAJOR = 1;
-constexpr int VERSION_MINOR = 7;
+constexpr int VERSION_MINOR = 8;
 constexpr int VERSION_PATCH = 0;
 
 /**
@@ -393,6 +393,23 @@ struct is_cloneable<
 template <typename T>
 constexpr bool is_cloneable_v = is_cloneable<T>::value;
 
+namespace detail {
+// True for C strings (string literals, char*, const char*). PubSub::Publish
+// converts these to std::string so they match std::string topics and never
+// share raw pointers across threads.
+template <typename T>
+constexpr bool is_c_string_v =
+    std::is_same_v<std::decay_t<T>, char *> ||
+    std::is_same_v<std::decay_t<T>, const char *>;
+
+// Converts a C string to std::string, rejecting null pointers (constructing
+// std::string from nullptr is undefined behavior).
+inline std::string to_std_string(const char *s) {
+  if (!s) throw std::invalid_argument("Cannot publish a null C string");
+  return std::string(s);
+}
+}  // namespace detail
+
 /**
  * @brief Base class for type-erased topics.
  */
@@ -639,8 +656,12 @@ class PubSub {
    */
   template <typename T>
   void Publish(const std::string &name, const T &message) {
-    auto topic = GetOrCreateTopic<T>(name);
-    topic->Publish(message);
+    if constexpr (detail::is_c_string_v<T>) {
+      GetOrCreateTopic<std::string>(name)->Publish(
+          detail::to_std_string(message));
+    } else {
+      GetOrCreateTopic<T>(name)->Publish(message);
+    }
   }
 
   /**
@@ -651,18 +672,23 @@ class PubSub {
    */
   template <typename T>
   void Publish(const std::string &name, T &&message) {
-    auto topic = GetOrCreateTopic<typename std::decay<T>::type>(name);
-    topic->Publish(std::forward<T>(message));
+    if constexpr (detail::is_c_string_v<T>) {
+      GetOrCreateTopic<std::string>(name)->Publish(
+          detail::to_std_string(message));
+    } else {
+      GetOrCreateTopic<std::decay_t<T>>(name)->Publish(std::forward<T>(message));
+    }
   }
 };
 
 /**
  * @brief Multiplexer for polling multiple subscribers efficiently.
  *
- * @note On Windows, waiting on more than 64 subscribers simultaneously will
- * trigger a fallback to the Windows Thread Pool API, which carries higher
- * latency and overhead. For optimal performance, distribute subscriptions
- * across multiple Selector or Worker instances (keeping each <= 64).
+ * @note On Windows, waiting on more than 63 subscribers simultaneously (64
+ * handles including the internal wakeup event) will trigger a fallback to the
+ * Windows Thread Pool API, which carries higher latency and overhead. For
+ * optimal performance, distribute subscriptions across multiple Selector or
+ * Worker instances (keeping each <= 63).
  */
 class Selector {
  private:
@@ -743,6 +769,14 @@ class Selector {
   }
 
   /**
+   * @brief Returns the number of currently tracked targets.
+   */
+  size_t TargetCount() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return targets_.size();
+  }
+
+  /**
    * @brief Adds a subscriber to the selector with a callback.
    * @tparam T The message type.
    * @param sub The subscriber to monitor.
@@ -752,14 +786,6 @@ class Selector {
    * referenced by the callback outlive the Selector or the Subscriber to
    * avoid dangling references.
    */
-  /**
-   * @brief Returns the number of currently tracked targets.
-   */
-  size_t TargetCount() const {
-    std::lock_guard<std::mutex> lock(mtx_);
-    return targets_.size();
-  }
-
   template <typename T, typename F>
   void Add(std::shared_ptr<Subscriber<T>> sub, F &&callback) {
     auto target = std::make_shared<WaitTarget>();
@@ -976,7 +1002,7 @@ class Selector {
 /**
  * @brief A background worker that automatically polls a selector.
  *
- * @note On Windows, limiting a Worker to a maximum of 64 subscriptions is
+ * @note On Windows, limiting a Worker to a maximum of 63 subscriptions is
  * recommended for optimal performance. Exceeding this limit invokes the
  * Thread Pool API fallback, which may increase processing latency.
  */
